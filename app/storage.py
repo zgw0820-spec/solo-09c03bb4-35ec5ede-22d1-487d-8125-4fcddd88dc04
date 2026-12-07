@@ -1,0 +1,238 @@
+"""SQLite-backed durable storage for one DHCPv4 server instance.
+
+Holds leases, address ranges, the handover job state machine and a ring of
+audit events. One connection per server, guarded by a process-wide lock so the
+UDP worker thread and the FastAPI handlers never race.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS leases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL UNIQUE,
+    mac TEXT NOT NULL,
+    state TEXT NOT NULL,                 -- leased | offered
+    offered_at REAL,
+    expires_at REAL,
+    xid INTEGER,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    imported INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_leases_mac ON leases(mac);
+CREATE INDEX IF NOT EXISTS idx_leases_state ON leases(state);
+
+CREATE TABLE IF NOT EXISTS ranges (
+    cidr TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,                 -- old | new | pending
+    paused INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handover_jobs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cidr TEXT NOT NULL,
+    status TEXT NOT NULL,                -- running | interrupted | done
+    fail_after INTEGER,
+    confirmed_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handover_entries (
+    job_id INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    state TEXT NOT NULL,                 -- pending | marked | confirmed | failed | free
+    detail TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (job_id, ip)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    direction TEXT NOT NULL,             -- recv | send | api | handover
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+"""
+
+
+class Store:
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---- generic --------------------------------------------------------
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
+
+    def query_one(self, sql: str, args: tuple = ()) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(sql, args).fetchone()
+
+    def execute(self, sql: str, args: tuple = ()) -> None:
+        with self._lock:
+            self._conn.execute(sql, args)
+            self._conn.commit()
+
+    # ---- events ---------------------------------------------------------
+    def add_event(self, direction: str, kind: str, detail: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events(ts, direction, kind, detail) VALUES (?,?,?,?)",
+                (time.time(), direction, kind, detail),
+            )
+            self._conn.execute(
+                "DELETE FROM events WHERE id NOT IN "
+                "(SELECT id FROM events ORDER BY id DESC LIMIT 500)"
+            )
+            self._conn.commit()
+
+    def list_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.query(
+            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (int(limit),)
+        )
+        return [dict(r) for r in rows]
+
+    # ---- ranges ---------------------------------------------------------
+    def upsert_range(self, cidr: str, owner: str, paused: bool = False) -> None:
+        self.execute(
+            "INSERT INTO ranges(cidr, owner, paused, updated_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(cidr) DO UPDATE SET owner=excluded.owner, "
+            "paused=excluded.paused, updated_at=excluded.updated_at",
+            (cidr, owner, 1 if paused else 0, time.time()),
+        )
+
+    def get_range(self, cidr: str) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM ranges WHERE cidr=?", (cidr,))
+
+    def list_ranges(self) -> list[sqlite3.Row]:
+        return self.query("SELECT * FROM ranges ORDER BY cidr")
+
+    def range_owner(self, cidr: str) -> str | None:
+        row = self.get_range(cidr)
+        return row["owner"] if row else None
+
+    def range_paused(self, cidr: str) -> bool:
+        row = self.get_range(cidr)
+        return bool(row and row["paused"])
+
+    def set_range_paused(self, cidr: str, paused: bool) -> None:
+        self.execute(
+            "UPDATE ranges SET paused=?, updated_at=? WHERE cidr=?",
+            (1 if paused else 0, time.time(), cidr),
+        )
+
+    def set_range_owner(self, cidr: str, owner: str) -> None:
+        self.execute(
+            "UPDATE ranges SET owner=?, updated_at=? WHERE cidr=?",
+            (owner, time.time(), cidr),
+        )
+
+    # ---- leases ---------------------------------------------------------
+    def get_lease_by_ip(self, ip: str) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM leases WHERE ip=?", (ip,))
+
+    def get_lease_by_mac(self, mac: str) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM leases WHERE mac=? AND state='leased' "
+            "ORDER BY updated_at DESC LIMIT 1", (mac,)
+        )
+
+    def list_leases(self) -> list[sqlite3.Row]:
+        return self.query("SELECT * FROM leases ORDER BY ip")
+
+    def upsert_lease(self, ip: str, mac: str, state: str,
+                     offered_at: float | None, expires_at: float | None,
+                     xid: int | None, imported: bool = False) -> None:
+        now = time.time()
+        self.execute(
+            "INSERT INTO leases(ip, mac, state, offered_at, expires_at, xid, "
+            "created_at, updated_at, imported) VALUES (?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(ip) DO UPDATE SET mac=excluded.mac, state=excluded.state, "
+            "offered_at=excluded.offered_at, expires_at=excluded.expires_at, "
+            "xid=excluded.xid, updated_at=excluded.updated_at, "
+            "imported=excluded.imported",
+            (ip, mac, state, offered_at, expires_at, xid, now, now,
+             1 if imported else 0),
+        )
+
+    def set_lease_state(self, ip: str, state: str,
+                        expires_at: float | None = None,
+                        xid: int | None = None) -> None:
+        self.execute(
+            "UPDATE leases SET state=?, expires_at=COALESCE(?, expires_at), "
+            "xid=COALESCE(?, xid), updated_at=? WHERE ip=?",
+            (state, expires_at, xid, time.time(), ip),
+        )
+
+    def delete_lease(self, ip: str) -> None:
+        self.execute("DELETE FROM leases WHERE ip=?", (ip,))
+
+    def prune_offers(self, ttl: float, now: float | None = None) -> None:
+        now = now or time.time()
+        self.execute(
+            "DELETE FROM leases WHERE state='offered' AND offered_at < ?",
+            (now - ttl,),
+        )
+
+    # ---- handover job ---------------------------------------------------
+    def save_job(self, cidr: str, status: str, fail_after: int | None,
+                 confirmed_count: int, last_error: str | None) -> None:
+        now = time.time()
+        self.execute(
+            "INSERT INTO handover_jobs(id, cidr, status, fail_after, "
+            "confirmed_count, last_error, created_at, updated_at) "
+            "VALUES (1,?,?,?,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET cidr=excluded.cidr, "
+            "status=excluded.status, fail_after=excluded.fail_after, "
+            "confirmed_count=excluded.confirmed_count, "
+            "last_error=excluded.last_error, updated_at=excluded.updated_at",
+            (cidr, status, fail_after, confirmed_count, last_error, now, now),
+        )
+
+    def get_job(self) -> sqlite3.Row | None:
+        return self.query_one("SELECT * FROM handover_jobs WHERE id=1")
+
+    def upsert_entry(self, job_id: int, ip: str, state: str,
+                     detail: str | None = None) -> None:
+        self.execute(
+            "INSERT INTO handover_entries(job_id, ip, state, detail, updated_at) "
+            "VALUES (1,?,?,?,?) ON CONFLICT(job_id, ip) DO UPDATE SET "
+            "state=excluded.state, detail=excluded.detail, updated_at=excluded.updated_at",
+            (ip, state, detail, time.time()),
+        )
+
+    def list_entries(self) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM handover_entries WHERE job_id=1 ORDER BY ip"
+        )
+
+    def get_entry(self, ip: str) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM handover_entries WHERE job_id=1 AND ip=?", (ip,)
+        )
+
+    def reset_entry(self, ip: str, state: str, detail: str | None) -> None:
+        self.upsert_entry(1, ip, state, detail)

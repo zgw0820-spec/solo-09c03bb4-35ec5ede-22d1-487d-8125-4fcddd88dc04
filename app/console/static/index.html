@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DHCPv4 在线迁移控制台</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700;
+          --err:#cf222e; --blue:#0969da; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; color:#1f2328; background:var(--bg); }
+  header { background:#24292f; color:#fff; padding:12px 20px; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; }
+  main { padding:18px 20px; max-width:1280px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; margin-bottom:16px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:8px; padding:14px; }
+  .card h2 { font-size:14px; margin:0 0 8px; display:flex; justify-content:space-between; }
+  .muted { color:#656d76; font-size:12px; }
+  table { border-collapse:collapse; width:100%; background:#fff; font-size:13px; }
+  th,td { border:1px solid var(--bd); padding:6px 8px; text-align:left; white-space:nowrap; }
+  th { background:#eaeef2; position:sticky; top:0; }
+  tr:nth-child(even) td { background:#fbfdff; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:10px; font-size:12px; font-weight:600; }
+  .tag.old { background:#fff1e5; color:#bc4c00; }
+  .tag.new { background:#dafbe1; color:var(--ok); }
+  .tag.pending { background:#fff8c5; color:var(--warn); }
+  .tag.none { background:#eaeef2; color:#656d76; }
+  .tag.leased { background:#ddf4ff; color:var(--blue); }
+  .tag.offered { background:#fff8c5; color:var(--warn); }
+  .tag.free { background:#eaeef2; color:#656d76; }
+  .tag.confirmed { background:#dafbe1; color:var(--ok); }
+  .tag.failed { background:#ffebe9; color:var(--err); }
+  .tag.marked { background:#fff8c5; color:var(--warn); }
+  button { border:1px solid var(--bd); background:#f6f8fa; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
+  button:hover { background:#eaeef2; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+  button.danger { color:var(--err); border-color:var(--err); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input,select { padding:5px 8px; border:1px solid var(--bd); border-radius:6px; font-size:13px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+  pre { background:#0d1117; color:#c9d1d9; padding:10px; border-radius:6px; font-size:12px;
+        max-height:260px; overflow:auto; margin:6px 0 0; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:900px){ .grid2 { grid-template-columns:1fr; } }
+  .log-ok { color:#7ee787; } .log-err { color:#ff7b72; } .log-warn { color:#e3b341; }
+  .scroll { max-height:420px; overflow:auto; border:1px solid var(--bd); border-radius:8px; }
+  .pill { font-family:ui-monospace,monospace; font-size:12px; }
+  h3 { font-size:14px; margin:14px 0 6px; }
+  .auto { margin-left:auto; display:flex; gap:8px; align-items:center; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DHCPv4 在线迁移控制台</h1>
+  <span class="muted" style="color:#adbac7">旧机 ↔ 新机 租约交接 · 本地 UDP 实跑</span>
+  <span class="auto">
+    <label><input type="checkbox" id="autoRefresh" checked> 自动刷新 3s</label>
+    <button onclick="load()">立即刷新</button>
+  </span>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><h2>旧 DHCP 服务器 <span id="old-role" class="tag old">old</span></h2>
+      <div id="old-info" class="muted"></div></div>
+    <div class="card"><h2>新 DHCP 服务器 <span id="new-role" class="tag new">new</span></h2>
+      <div id="new-info" class="muted"></div></div>
+    <div class="card"><h2>交接任务</h2><div id="job-info" class="muted">无</div></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h3>① 地址段交接</h3>
+      <div class="row">
+        <input id="cidr" value="10.10.20.16/28" size="16" placeholder="CIDR，如 10.10.20.16/28">
+        <label class="muted">故障注入：确认 <input id="failAfter" type="number" min="1" style="width:64px" placeholder="N"> 址后中断</label>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="startHandover(false)">启动交接（自动）</button>
+        <button onclick="startHandover(true)">启动（手动单步）</button>
+        <button onclick="stepHandover()">单步推进一址</button>
+        <button class="danger" onclick="stopHandover()">模拟中断</button>
+        <button onclick="retryHandover()">中断重试</button>
+        <button onclick="finalizeHandover()">完成交接</button>
+      </div>
+      <h3>段内暂缓发租（旧机，段外照常）</h3>
+      <div class="row">
+        <input id="pauseCidr" value="10.10.20.32/28" size="16">
+        <button onclick="setPause(true)">暂缓发租</button>
+        <button onclick="setPause(false)">恢复发租</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>② 本地 UDP 实测（真实 DISCOVER/OFFER/REQUEST/ACK）</h3>
+      <div class="row">
+        <label>MAC <input id="clientMac" placeholder="留空随机" size="18"></label>
+        <label>请求 IP <input id="reqIp" placeholder="可选" size="15"></label>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="runDora()">首次取址 DORA</button>
+      </div>
+      <h3>③ 迟到 DHCPREQUEST 试跑</h3>
+      <div class="muted">针对旧机重放旧 Offer 对应的 REQUEST，期望旧机 NAK（绝不能 ACK）</div>
+      <div class="row">
+        <label>地址 <input id="lateIp" value="10.10.20.20" size="15"></label>
+        <label>MAC <input id="lateMac" placeholder="留空随机" size="18"></label>
+        <button class="danger" onclick="runLate()">试跑迟到请求</button>
+      </div>
+    </div>
+  </div>
+
+  <h3>逐址视图：发租方 / 占用情况 / 交接状态</h3>
+  <div class="scroll"><table id="addrTable">
+    <thead><tr><th>地址</th><th>所属段</th><th>发租方</th><th>占用</th>
+      <th>旧机记录</th><th>新机记录</th><th>交接条目</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+
+  <div class="grid2" style="margin-top:14px">
+    <div class="card"><h3>操作结果</h3><pre id="result">（等待操作）</pre></div>
+    <div class="card"><h3>双方事件日志</h3><pre id="logs" class="muted">加载中…</pre></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let overview = null;
+
+function esc(s){ return String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function tag(cls, txt){ return `<span class="tag ${cls}">${esc(txt)}</span>`; }
+function show(obj, ok=true){
+  const el = $("result");
+  el.className = ok ? "log-ok" : "log-err";
+  el.textContent = JSON.stringify(obj, null, 2);
+}
+async function api(path, opts={}){
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const data = await r.json().catch(()=>({detail:r.statusText}));
+  if(!r.ok) throw Object.assign(new Error(data.detail || r.statusText), {data});
+  return data;
+}
+
+async function load(){
+  try {
+    overview = await api("/api/overview");
+    renderStatus(); renderTable(); renderLogs();
+  } catch(e){ $("logs").textContent = "加载失败: " + e.message; }
+}
+function renderStatus(){
+  const {old, new: nw, job} = overview;
+  $("old-info").innerHTML = `server-id <b class="pill">${esc(old.server_id)}</b><br>
+    UDP/${old.dhcp_port} · 租约 ${old.lease_count} 条<br>` +
+    old.ranges.map(r => `段 ${r.cidr} ${tag(r.owner==='old'?'old':r.owner==='new'?'new':'pending', r.owner)} ${r.paused?tag('failed','已暂缓'):''}`).join("<br>");
+  $("new-info").innerHTML = `server-id <b class="pill">${esc(nw.server_id)}</b><br>
+    UDP/${nw.dhcp_port} · 租约 ${nw.lease_count} 条<br>` +
+    nw.ranges.map(r => `段 ${r.cidr} ${tag(r.owner==='new'?'new':'none', r.owner)} ${r.paused?tag('failed','paused'):''}`).join("<br>");
+  const j = job.job;
+  $("job-info").innerHTML = j
+    ? `段 <b>${esc(j.cidr)}</b> · 状态 ${tag(j.status==='done'?'confirmed':j.status==='interrupted'?'failed':'pending', j.status)}<br>
+       已确认 ${j.confirmed_count} · 阈值 ${j.fail_after ?? '—'}<br>${j.last_error?esc(j.last_error):''}`
+    : "无活动任务";
+}
+function leaseCell(x){
+  if(!x) return '<span class="muted">—</span>';
+  return `${tag(x.state==='leased'?'leased':'offered', x.state)} ${esc(x.mac)}<br>
+    <span class="muted">${x.active?'有效':'失效'} · 剩 ${x.remaining??'—'}s${x.imported?' · 迁入':''}</span>`;
+}
+function renderTable(){
+  const entries = Object.fromEntries(overview.job.entries.map(e=>[e.ip,e]));
+  const tb = $("addrTable").querySelector("tbody");
+  tb.innerHTML = overview.addresses.map(r => {
+    const party = r.serving_party;
+    const pcls = party==='old'?'old':party==='new'?'new':party.startsWith('pending')?'pending':'none';
+    const e = entries[r.ip];
+    return `<tr><td class="pill">${r.ip}</td><td>${r.range??'—'}</td>
+      <td>${tag(pcls, party)}</td>
+      <td>${r.occupied?tag('leased','占用'):tag('free','空闲')}</td>
+      <td>${leaseCell(r.old)}</td><td>${leaseCell(r.new)}</td>
+      <td>${e?tag(e.state==='confirmed'?'confirmed':e.state==='failed'?'failed':e.state==='marked'?'marked':'free', e.state):'<span class="muted">—</span>'}</td></tr>`;
+  }).join("");
+}
+async function renderLogs(){
+  try {
+    const ev = await api("/api/events?limit=40");
+    const fmt = list => list.map(e =>
+      `${new Date(e.ts*1000).toLocaleTimeString()} ${e.direction.padEnd(8)} ${e.kind.padEnd(10)} ${e.detail}`).join("\n");
+    $("logs").innerHTML =
+      `<span class="log-warn">── 旧机 ──</span>\n${esc(fmt(ev.old))}\n\n<span class="log-ok">── 新机 ──</span>\n${esc(fmt(ev.new))}`;
+  } catch(e){}
+}
+
+async function startHandover(manual){
+  try {
+    const body = {cidr: $("cidr").value.trim(),
+      fail_after: $("failAfter").value ? Number($("failAfter").value) : null};
+    const r = await api("/api/handover/start", {method:"POST", body:JSON.stringify(body)});
+    show(r);
+    if(!manual) await api("/api/handover/auto", {method:"POST"});
+    setTimeout(load, 400);
+  } catch(e){ show({error:e.message}, false); }
+}
+async function stepHandover(){ try { show(await api("/api/handover/step",{method:"POST"})); setTimeout(load,300);} catch(e){ show({error:e.message},false);} }
+async function stopHandover(){ try { show(await api("/api/handover/stop",{method:"POST"})); setTimeout(load,300);} catch(e){ show({error:e.message},false);} }
+async function retryHandover(){ try { show(await api("/api/handover/retry",{method:"POST"})); setTimeout(load,500);} catch(e){ show({error:e.message},false);} }
+async function finalizeHandover(){ try { show(await api("/api/handover/finalize",{method:"POST"})); setTimeout(load,300);} catch(e){ show({error:e.message},false);} }
+async function setPause(p){
+  try { show(await api("/api/ranges/pause",{method:"POST", body:JSON.stringify({cidr:$("pauseCidr").value.trim(), paused:p})})); setTimeout(load,300);}
+  catch(e){ show({error:e.message},false);}
+}
+async function runDora(){
+  try {
+    const p = new URLSearchParams();
+    if($("clientMac").value.trim()) p.set("mac", $("clientMac").value.trim());
+    if($("reqIp").value.trim()) p.set("requested_ip", $("reqIp").value.trim());
+    const r = await api("/api/client/dora?"+p.toString(), {method:"POST"});
+    show(r, r.ok); setTimeout(load,300);
+  } catch(e){ show({error:e.message},false);}
+}
+async function runLate(){
+  try {
+    const r = await api("/api/client/late-request",{method:"POST",
+      body:JSON.stringify({ip:$("lateIp").value.trim(), mac:$("lateMac").value.trim()||null})});
+    show(r, r.ok); setTimeout(load,300);
+  } catch(e){ show({error:e.message},false);}
+}
+load();
+setInterval(()=>{ if($("autoRefresh").checked) load(); }, 3000);
+</script>
+</body>
+</html>
