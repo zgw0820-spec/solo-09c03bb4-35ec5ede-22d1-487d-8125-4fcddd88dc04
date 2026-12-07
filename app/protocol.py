@@ -45,6 +45,10 @@ OPT_RENEWAL_TIME = 58
 OPT_REBINDING_TIME = 59
 OPT_VENDOR = 60
 OPT_CLIENT_ID = 61
+# Private-use option (RFC 2132 reserves 224-254): a per-OFFER nonce echoed by
+# the lab's stepwise test client so a replayed old REQUEST can never confirm
+# a newer OFFER, even when IP and MAC are identical.
+OPT_OFFER_TOKEN = 224
 OPT_END = 255
 
 MAGIC_COOKIE = 0x63825363

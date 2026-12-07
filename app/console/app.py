@@ -11,12 +11,13 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import protocol as proto
-from ..dhcp_client import DHCPClient, random_mac
+from ..dhcp_client import random_mac
+from ..lab_session import StepLab
 
 OLD_URL = os.getenv("OLD_API_URL", "http://127.0.0.1:8001")
 NEW_URL = os.getenv("NEW_API_URL", "http://127.0.0.1:8002")
@@ -33,6 +34,11 @@ DISCOVER_TARGETS = [(h, int(p)) for h, p in DISCOVER_TARGETS]
 OLD_UDP = tuple(os.getenv("OLD_UDP_ADDR", "127.0.0.1:67").rsplit(":", 1))
 OLD_UDP = (OLD_UDP[0], int(OLD_UDP[1]))
 CLIENT_PORT = int(os.getenv("DHCP_CLIENT_PORT", "68"))
+
+# One persistent real-UDP client for the stepwise panel AND the one-shot DORA
+# buttons, so two sockets never bind the same client port (which would split
+# incoming datagrams under SO_REUSEADDR).
+lab = StepLab(client_port=CLIENT_PORT)
 
 app = FastAPI(title="DHCPv4 migration console")
 _stop_flag = threading.Event()
@@ -140,12 +146,55 @@ def pause_range(body: PauseBody):
     return r.json()
 
 
+# ---- reservation (old server's retained segment) proxies ----------------
+class ResCountBody(BaseModel):
+    cidr: str
+    reserved_count: int = Field(ge=0)
+
+
+class ResMacBody(BaseModel):
+    cidr: str
+    mac: str
+    label: str | None = None
+
+
+def _old_request(method: str, path: str, **kw) -> JSONResponse:
+    """Forward a control call to the old instance, preserving its status
+    code and JSON body (the 409 'slot shortage' prompt is shown verbatim)."""
+    with client() as c:
+        r = c.request(method, f"{OLD_URL}{path}", timeout=HTTP_TIMEOUT, **kw)
+    try:
+        content = r.json()
+    except ValueError:
+        content = {"detail": r.text}
+    return JSONResponse(status_code=r.status_code, content=content)
+
+
+@app.get("/api/reservation/status")
+def reservation_status(cidr: str):
+    return _old_request("GET", "/reservation/status", params={"cidr": cidr})
+
+
+@app.post("/api/reservation/count")
+def reservation_count(body: ResCountBody):
+    return _old_request("POST", "/reservation/count", json=body.model_dump())
+
+
+@app.post("/api/reservation/mac/add")
+def reservation_mac_add(body: ResMacBody):
+    return _old_request("POST", "/reservation/mac/add", json=body.model_dump())
+
+
+@app.post("/api/reservation/mac/remove")
+def reservation_mac_remove(body: ResMacBody):
+    return _old_request("POST", "/reservation/mac/remove", json=body.model_dump())
+
+
 # ---- real UDP DHCP tests -------------------------------------------------
 @app.post("/api/client/dora")
 def client_dora(requested_ip: str | None = None, mac: str | None = None):
     mac = mac or random_mac()
-    with DHCPClient(client_port=CLIENT_PORT) as dhcp:
-        return dhcp.dora(mac, DISCOVER_TARGETS, requested_ip=requested_ip)
+    return lab.dora_once(mac, DISCOVER_TARGETS, requested_ip=requested_ip)
 
 
 class LateBody(BaseModel):
@@ -160,8 +209,48 @@ def client_late(body: LateBody):
         old_status = c.get(f"{OLD_URL}/status").json()
     sid = body.server_id or old_status["server_id"]
     mac = body.mac or random_mac()
-    with DHCPClient(client_port=CLIENT_PORT) as dhcp:
-        return dhcp.late_request(mac, OLD_UDP, body.ip, sid)
+    return lab.late_once(mac, OLD_UDP, body.ip, sid)
+
+
+# ---- stepwise UDP trial (web panel section ⑤) ----------------------------
+class StepDiscoverBody(BaseModel):
+    mac: str | None = None
+    requested_ip: str | None = None
+    timeout: float = Field(default=2.0, ge=0.5, le=10)
+
+
+class StepRequestBody(BaseModel):
+    round_id: str | None = None
+    token_hex: str | None = None
+
+
+class StaleDemoBody(BaseModel):
+    mac: str | None = None
+    requested_ip: str | None = None
+    timeout: float = Field(default=2.0, ge=0.5, le=10)
+
+
+@app.post("/api/lab/discover")
+def lab_discover(body: StepDiscoverBody):
+    return lab.discover(body.mac, OLD_UDP,
+                        requested_ip=body.requested_ip or None,
+                        timeout=body.timeout)
+
+
+@app.post("/api/lab/request")
+def lab_request(body: StepRequestBody):
+    return lab.request(round_id=body.round_id, token_hex=body.token_hex)
+
+
+@app.post("/api/lab/stale-demo")
+def lab_stale_demo(body: StaleDemoBody):
+    return lab.stale_demo(mac=body.mac, target=OLD_UDP, timeout=body.timeout,
+                          requested_ip=body.requested_ip or None)
+
+
+@app.post("/api/lab/reset")
+def lab_reset():
+    return lab.reset()
 
 
 # ---- handover orchestration ---------------------------------------------

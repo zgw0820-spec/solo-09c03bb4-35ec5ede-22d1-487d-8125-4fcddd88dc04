@@ -5,16 +5,86 @@ socket (no privileged raw sockets needed), can replay a late REQUEST for an
 old OFFER, and can send DECLINE. Broadcast or unicast targets are both
 supported so the same code works in Docker (L2 broadcast) and in the local
 loopback lab (unicast to high ports).
+
+The stepwise web panel keeps one long-lived client instance (see
+``app.lab_session.StepLab``) and drives one DISCOVER / REQUEST at a time;
+every received packet is decoded for the page. OFFERs carry a private
+option-224 token that the client echoes in REQUEST, which lets the lab prove
+that a replayed old REQUEST cannot confirm a newer OFFER for the same IP/MAC.
 """
 from __future__ import annotations
 
 import secrets
 import socket
+import struct
 import time
 
 from . import protocol as p
 
 CLIENT_PORT = 68
+
+OPTION_NAMES = {
+    p.OPT_SUBNET_MASK: "subnet-mask",
+    p.OPT_ROUTER: "router",
+    p.OPT_DNS: "dns",
+    p.OPT_BROADCAST: "broadcast",
+    p.OPT_REQUESTED_IP: "requested-ip",
+    p.OPT_LEASE_TIME: "lease-time",
+    p.OPT_MSG_TYPE: "msg-type",
+    p.OPT_SERVER_ID: "server-id",
+    p.OPT_PARAM_REQUEST: "param-request-list",
+    p.OPT_RENEWAL_TIME: "renewal-time",
+    p.OPT_REBINDING_TIME: "rebinding-time",
+    p.OPT_VENDOR: "vendor-id",
+    p.OPT_CLIENT_ID: "client-id",
+    p.OPT_OFFER_TOKEN: "offer-token(224)",
+}
+
+
+def describe_packet(reply: p.DHCPPacket,
+                    addr: tuple[str, int] | None = None) -> dict:
+    """JSON-safe, human-readable decoding of a received DHCP packet."""
+    opts = []
+    for code, raw in sorted(reply.options.items()):
+        item: dict = {"code": code,
+                      "name": OPTION_NAMES.get(code, f"private-opt-{code}"),
+                      "length": len(raw), "hex": raw.hex()}
+        if code == p.OPT_MSG_TYPE and raw:
+            item["value"] = p.MSG_NAMES.get(raw[0], str(raw[0]))
+        elif code in (p.OPT_SUBNET_MASK, p.OPT_ROUTER, p.OPT_DNS,
+                      p.OPT_BROADCAST, p.OPT_REQUESTED_IP, p.OPT_SERVER_ID) \
+                and len(raw) == 4:
+            item["ip"] = p._ip(raw)
+        elif code in (p.OPT_LEASE_TIME, p.OPT_RENEWAL_TIME,
+                     p.OPT_REBINDING_TIME) and len(raw) == 4:
+            item["seconds"] = struct.unpack("!I", raw)[0]
+        elif code == p.OPT_OFFER_TOKEN:
+            item["token"] = raw.hex()
+        elif code == p.OPT_CLIENT_ID:
+            item["client_id_hex"] = raw.hex()
+        opts.append(item)
+    return {
+        "from": addr[0] if addr else "local",
+        "from_port": addr[1] if addr else None,
+        "op": "BOOTREPLY" if reply.op == p.BOOTREPLY else "BOOTREQUEST",
+        "type": p.MSG_NAMES.get(reply.msg_type or 0, str(reply.msg_type)),
+        "msg_type_code": reply.msg_type,
+        "xid": hex(reply.xid),
+        "xid_int": reply.xid,
+        "ciaddr": reply.ciaddr,
+        "yiaddr": reply.yiaddr,
+        "siaddr": reply.siaddr,
+        "giaddr": reply.giaddr,
+        "chaddr": reply.chaddr.hex(":"),
+        "flags": hex(reply.flags),
+        "server_id": reply.server_id,
+        "requested_ip": reply.requested_ip,
+        "lease_seconds": reply.lease_time,
+        "offer_token": (reply.options.get(p.OPT_OFFER_TOKEN).hex()
+                         if reply.options.get(p.OPT_OFFER_TOKEN) else None),
+        "options": opts,
+        "raw_hex": reply.encode().hex(),
+    }
 
 
 def _is_broadcast(host: str) -> bool:
@@ -36,7 +106,9 @@ class DHCPClient:
         self.client_port = client_port
         self.sock: socket.socket | None = None
 
-    def __enter__(self) -> "DHCPClient":
+    def open(self) -> "DHCPClient":
+        if self.sock is not None:
+            return self
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -45,13 +117,20 @@ class DHCPClient:
         self.sock = sock
         return self
 
-    def __exit__(self, *exc) -> None:
+    def close(self) -> None:
         if self.sock:
             self.sock.close()
             self.sock = None
 
+    def __enter__(self) -> "DHCPClient":
+        return self.open()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     # ---- low level ------------------------------------------------------
     def _send(self, pkt: p.DHCPPacket, target: tuple[str, int]) -> None:
+        assert self.sock is not None
         self.sock.sendto(pkt.encode(), target)
 
     def _recv_replies(self, deadline: float) -> list[tuple[p.DHCPPacket, tuple]]:
@@ -60,6 +139,7 @@ class DHCPClient:
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
+            assert self.sock is not None
             self.sock.settimeout(min(remaining, 0.5))
             try:
                 data, addr = self.sock.recvfrom(4096)
@@ -72,11 +152,47 @@ class DHCPClient:
                 replies.append((reply, addr))
         return replies
 
+    def collect_xid(self, xid: int, timeout: float,
+                    msg_types: set[int] | None = None,
+                    quiet_grace: float = 0.35
+                    ) -> list[tuple[p.DHCPPacket, tuple]]:
+        """Collect replies matching one transaction xid.
+
+        Returns early once at least one matching packet arrived and the link
+        has been quiet for ``quiet_grace`` seconds; a silent server still
+        consumes the full ``timeout``.
+        """
+        assert self.sock is not None
+        deadline = time.time() + timeout
+        got: list[tuple[p.DHCPPacket, tuple]] = []
+        quiet_deadline: float | None = None
+        while time.time() < deadline:
+            now = time.time()
+            if quiet_deadline is not None and now >= quiet_deadline:
+                break
+            remaining = deadline - now
+            self.sock.settimeout(min(remaining, 0.5))
+            try:
+                data, addr = self.sock.recvfrom(4096)
+                reply = p.parse_packet(data)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if reply.op != p.BOOTREPLY or reply.xid != xid:
+                continue
+            if msg_types is not None and reply.msg_type not in msg_types:
+                continue
+            got.append((reply, addr))
+            quiet_deadline = time.time() + quiet_grace
+        return got
+
     def _build(self, mtype: int, mac: str, xid: int,
                requested_ip: str | None = None,
                server_id: str | None = None,
                ciaddr: str = "0.0.0.0",
-               broadcast: bool = True) -> p.DHCPPacket:
+               broadcast: bool = True,
+               offer_token: bytes | None = None) -> p.DHCPPacket:
         opts: dict[int, bytes] = {
             p.OPT_MSG_TYPE: bytes([mtype]),
             p.OPT_CLIENT_ID: b"\x01" + mac_bytes(mac),
@@ -87,6 +203,8 @@ class DHCPClient:
             opts[p.OPT_REQUESTED_IP] = p._ip_bytes(requested_ip)
         if server_id:
             opts[p.OPT_SERVER_ID] = p._ip_bytes(server_id)
+        if offer_token is not None:
+            opts[p.OPT_OFFER_TOKEN] = offer_token
         return p.DHCPPacket(
             op=p.BOOTREQUEST, xid=xid,
             flags=p.BROADCAST_FLAG if broadcast else 0,
@@ -136,9 +254,14 @@ class DHCPClient:
             0 if requested_ip and o[0].yiaddr == requested_ip else 1,
             p.ip_to_int(o[0].yiaddr)))
         offer, offer_addr = offers[0]
+        # Echo the per-OFFER token (option 224) so the server can bind this
+        # REQUEST to the exact OFFER it issued, including re-offers of the
+        # same IP to the same MAC.
+        offer_token = offer.options.get(p.OPT_OFFER_TOKEN)
         request = self._build(
             p.REQUEST, mac, xid,
             requested_ip=offer.yiaddr, server_id=offer.server_id,
+            offer_token=offer_token,
         )
         # Send REQUEST to the selected server. In broadcast mode (Docker L2)
         # a single broadcast suffices; in unicast/loopback mode target it

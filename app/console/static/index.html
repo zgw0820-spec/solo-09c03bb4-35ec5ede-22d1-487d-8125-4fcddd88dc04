@@ -31,6 +31,7 @@
   .tag.confirmed { background:#dafbe1; color:var(--ok); }
   .tag.failed { background:#ffebe9; color:var(--err); }
   .tag.marked { background:#fff8c5; color:var(--warn); }
+  .tag.reserve { background:#fbefff; color:#8250df; }
   button { border:1px solid var(--bd); background:#f6f8fa; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
   button:hover { background:#eaeef2; }
   button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
@@ -47,6 +48,33 @@
   .pill { font-family:ui-monospace,monospace; font-size:12px; }
   h3 { font-size:14px; margin:14px 0 6px; }
   .auto { margin-left:auto; display:flex; gap:8px; align-items:center; font-size:12px; }
+  .slots { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .slot { border:1px solid var(--bd); border-radius:6px; padding:3px 8px; font-size:12px;
+          font-family:ui-monospace,monospace; background:#fff; cursor:default; min-width:96px; }
+  .slot.free { background:#f6f8fa; color:#656d76; }
+  .slot.leased { background:#ddf4ff; border-color:#b6dcff; color:#0a3d62; }
+  .slot.offered { background:#fff8c5; border-color:#f0d98c; color:#7d5e00; }
+  .slot .s-mac { display:block; font-family:inherit; font-size:10px; opacity:.85; }
+  .slot .s-badge { display:inline-block; margin-left:4px; padding:0 5px; border-radius:8px;
+                   background:#cf222e; color:#fff; font-size:10px; font-family:sans-serif; }
+  .mac-chip { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--bd);
+              background:#fff; border-radius:14px; padding:2px 6px 2px 10px; margin:2px;
+              font-family:ui-monospace,monospace; font-size:12px; }
+  .mac-chip button { padding:0 7px; border-radius:50%; line-height:16px; font-size:12px; }
+  .step-transcript { margin-top:10px; max-height:420px; overflow:auto; }
+  .pkt { border:1px solid var(--bd); border-radius:8px; margin:8px 0; background:#fff; }
+  .pkt h4 { margin:0; padding:7px 10px; font-size:12px; border-bottom:1px solid var(--bd);
+            display:flex; gap:8px; align-items:center; flex-wrap:wrap; background:#eaeef2;
+            border-radius:8px 8px 0 0; }
+  .pkt .pkt-body { padding:8px 10px; font-size:12px; }
+  .pkt table { font-size:11px; }
+  .pkt details { margin-top:6px; }
+  .pkt code { word-break:break-all; font-size:10px; color:#57606a; }
+  .verdict-ok { color:var(--ok); font-weight:700; }
+  .verdict-bad { color:var(--err); font-weight:700; }
+  .inline-msg { font-size:12px; font-weight:600; }
+  .inline-msg.err { color:var(--err); }
+  .inline-msg.ok { color:var(--ok); }
 </style>
 </head>
 <body>
@@ -109,6 +137,67 @@
     </div>
   </div>
 
+  <h3>④ 抢修终端保留段：保留数 / 登记 MAC / 段内空位（旧机留守段，真实 UDP）</h3>
+  <div class="grid2">
+    <div class="card">
+      <h2>留守段保留设置 <span id="resOwnerTag" class="tag old">old</span></h2>
+      <div class="row">
+        <label>留守段 CIDR
+          <input id="resCidr" value="10.10.20.32/28" size="16" placeholder="如 10.10.20.32/28">
+        </label>
+        <button onclick="loadReservation()">刷新段状态</button>
+      </div>
+      <div class="row">
+        <label>保留数（留给抢修终端的空位数）
+          <input id="resCount" type="number" min="0" step="1" style="width:90px">
+        </label>
+        <button class="primary" onclick="saveResCount()">保存保留数</button>
+        <span id="resMsg" class="inline-msg"></span>
+      </div>
+      <div id="resSummary" class="muted"></div>
+      <h3>登记可使用保留空位的抢修终端 MAC</h3>
+      <div class="row">
+        <input id="resMac" placeholder="MAC，如 02:00:00:00:00:91" size="20">
+        <input id="resLabel" placeholder="备注（可选）" size="16">
+        <button onclick="addResMac()">登记 MAC</button>
+      </div>
+      <div id="resMacList"></div>
+      <h3>段内空位一览（有效租约与未超时 Offer 均占位）</h3>
+      <div id="resSlots" class="slots"></div>
+      <div class="muted" style="margin-top:8px">
+        规则：普通终端首次取址时，<b>发出 Offer 后剩余空位仍 ≥ 保留数</b> 才会从本段发租；
+        已登记抢修 MAC 可直接使用保留空位。保存时若保留数超过当前空位会被拒绝并沿用原设置。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>⑤ 本地 UDP 分步试取址（直发旧机留守段，回包逐包解码）</h2>
+      <div class="row">
+        <label>终端 MAC
+          <input id="stepMac" placeholder="留空则随机（按普通终端）" size="20">
+        </label>
+        <label>请求 IP <input id="stepReqIp" placeholder="可选" size="15"></label>
+        <button onclick="randomStepMac()">随机 MAC</button>
+        <button onclick="stepReset()">清空会话</button>
+      </div>
+      <div class="row">
+        <button class="primary" onclick="stepDiscover()">步骤 1 · 发 DISCOVER，查看 OFFER 回包</button>
+        <button onclick="stepRequest()">步骤 2 · 用当前 OFFER 的令牌发 REQUEST</button>
+      </div>
+      <div class="row">
+        <button class="danger" onclick="runStaleDemo()">引导演练：同址二次 Offer → 重放旧 REQUEST</button>
+        <span id="stepVerdict" class="inline-msg"></span>
+      </div>
+      <div class="muted">
+        OFFER 带私有选项 224「Offer 令牌」，REQUEST 原样回带。同一地址再次发给同一 MAC 会生成新令牌；
+        旧 REQUEST 携带旧令牌，服务器必须 NAK，不能确认新 Offer。
+      </div>
+      <div id="stepTranscript" class="step-transcript">
+        <div class="muted" id="stepPlaceholder">（尚未进行分步取址；点击步骤按钮后这里展示实发/实收的 DHCP 报文与选项）</div>
+      </div>
+    </div>
+  </div>
+
   <h3>逐址视图：发租方 / 占用情况 / 交接状态</h3>
   <div class="scroll"><table id="addrTable">
     <thead><tr><th>地址</th><th>所属段</th><th>发租方</th><th>占用</th>
@@ -125,8 +214,10 @@
 <script>
 const $ = id => document.getElementById(id);
 let overview = null;
+let resData = null;
+let stepRoundId = null;
 
-function esc(s){ return String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function esc(s){ return String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function tag(cls, txt){ return `<span class="tag ${cls}">${esc(txt)}</span>`; }
 function show(obj, ok=true){
   const el = $("result");
@@ -136,7 +227,9 @@ function show(obj, ok=true){
 async function api(path, opts={}){
   const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
   const data = await r.json().catch(()=>({detail:r.statusText}));
-  if(!r.ok) throw Object.assign(new Error(data.detail || r.statusText), {data});
+  if(!r.ok) throw Object.assign(new Error(
+    (typeof data.detail === "object" && data.detail?.message) ? data.detail.message
+      : (typeof data.detail === "string" ? data.detail : r.statusText)), {data, status:r.status});
   return data;
 }
 
@@ -145,12 +238,13 @@ async function load(){
     overview = await api("/api/overview");
     renderStatus(); renderTable(); renderLogs();
   } catch(e){ $("logs").textContent = "加载失败: " + e.message; }
+  loadReservation();
 }
 function renderStatus(){
   const {old, new: nw, job} = overview;
   $("old-info").innerHTML = `server-id <b class="pill">${esc(old.server_id)}</b><br>
     UDP/${old.dhcp_port} · 租约 ${old.lease_count} 条<br>` +
-    old.ranges.map(r => `段 ${r.cidr} ${tag(r.owner==='old'?'old':r.owner==='new'?'new':'pending', r.owner)} ${r.paused?tag('failed','已暂缓'):''}`).join("<br>");
+    old.ranges.map(r => `段 ${r.cidr} ${tag(r.owner==='old'?'old':r.owner==='new'?'new':'pending', r.owner)} ${r.paused?tag('failed','已暂缓'):''} ${r.reserved_count?tag('reserve','保留'+r.reserved_count):''}`).join("<br>");
   $("new-info").innerHTML = `server-id <b class="pill">${esc(nw.server_id)}</b><br>
     UDP/${nw.dhcp_port} · 租约 ${nw.lease_count} 条<br>` +
     nw.ranges.map(r => `段 ${r.cidr} ${tag(r.owner==='new'?'new':'none', r.owner)} ${r.paused?tag('failed','paused'):''}`).join("<br>");
@@ -223,6 +317,204 @@ async function runLate(){
     show(r, r.ok); setTimeout(load,300);
   } catch(e){ show({error:e.message},false);}
 }
+
+// ---- ④ 抢修终端保留段 ---------------------------------------------------
+function resCidr(){ return $("resCidr").value.trim(); }
+function setResMsg(text, ok){ const el=$("resMsg"); el.textContent=text||""; el.className="inline-msg "+(ok?"ok":"err"); }
+
+async function loadReservation(){
+  const cidr = resCidr();
+  if(!cidr) return;
+  try {
+    resData = await api("/api/reservation/status?cidr="+encodeURIComponent(cidr));
+    renderReservation();
+  } catch(e){
+    $("resSummary").innerHTML = `<span class="inline-msg err">段状态加载失败：${esc(e.message)}</span>`;
+  }
+}
+
+function renderReservation(){
+  const s = resData; if(!s) return;
+  const tagEl = $("resOwnerTag");
+  tagEl.textContent = s.owner || "?";
+  tagEl.className = "tag " + (s.owner==="old"?"old":s.owner==="new"?"new":"pending");
+  if(document.activeElement !== $("resCount")) $("resCount").value = s.reserved_count;
+  $("resSummary").innerHTML =
+    `段内主机 <b>${s.hosts_total}</b> · 有效租约 <b>${s.leased_count}</b> · ` +
+    `未超时 Offer <b>${s.offer_count}</b> · 已占位 <b>${s.occupied_count}</b> · ` +
+    `空位 <b style="color:var(--ok)">${s.free_count}</b> · 当前保留数 <b>${s.reserved_count}</b>` +
+    (s.paused ? " " + tag("failed","已暂缓发租") : "");
+  $("resMacList").innerHTML = s.reserved_macs.length
+    ? s.reserved_macs.map(m => `<span class="mac-chip" title="${esc(m.label||"")}">` +
+        `${esc(m.mac)}${m.label?` <span class="muted">${esc(m.label)}</span>`:""}` +
+        `<button title="移除登记" onclick="removeResMac('${esc(m.mac)}')">×</button></span>`).join("")
+    : '<span class="muted">尚未登记抢修终端 MAC；登记后这些 MAC 的首次取址不受普通终端保留下限限制。</span>';
+  $("resSlots").innerHTML = s.slots.map(sl => {
+    const sub = sl.status==="leased"
+      ? `${esc(sl.mac)} · 剩 ${sl.remaining==null?"∞":sl.remaining}s`
+      : sl.status==="offered"
+        ? `${esc(sl.mac)} · Offer 剩 ${sl.offer_remaining}s`
+        : "空闲";
+    return `<div class="slot ${sl.status}" title="${sl.status} ${esc(sl.mac||"")}">` +
+      `${sl.ip}${sl.repair_mac?'<span class="s-badge">抢修</span>':""}` +
+      `<span class="s-mac">${sub}</span></div>`;
+  }).join("");
+}
+
+async function saveResCount(){
+  const n = Number($("resCount").value);
+  if(!Number.isInteger(n) || n < 0){ setResMsg("请输入 ≥ 0 的整数保留数", false); return; }
+  try {
+    const r = await api("/api/reservation/count",{method:"POST",
+      body:JSON.stringify({cidr:resCidr(), reserved_count:n})});
+    setResMsg(`已保存：保留数 ${r.reserved_count}（当前空位 ${r.free_count}）`, true);
+    show({saved:true, cidr:r.cidr, reserved_count:r.reserved_count,
+          free_count:r.free_count, leased:r.leased_count, offers:r.offer_count}, true);
+    await loadReservation(); setTimeout(load, 200);
+  } catch(e){
+    setResMsg("保存被拒绝：" + e.message + "；已沿用原保留数", false);
+    show({error:e.message, status:e.status, serverDetail:e.data?.detail}, false);
+    await loadReservation();
+  }
+}
+
+async function addResMac(){
+  const mac = $("resMac").value.trim();
+  if(!mac){ setResMsg("请输入要登记的 MAC", false); return; }
+  try {
+    const r = await api("/api/reservation/mac/add",{method:"POST",
+      body:JSON.stringify({cidr:resCidr(), mac, label:$("resLabel").value.trim()||null})});
+    $("resMac").value = ""; $("resLabel").value = "";
+    setResMsg(`已登记抢修终端 MAC（段内现有 ${r.reserved_macs.length} 个）`, true);
+    await loadReservation(); setTimeout(load, 200);
+  } catch(e){ setResMsg("登记失败：" + e.message, false); show({error:e.message}, false); }
+}
+
+async function removeResMac(mac){
+  try {
+    await api("/api/reservation/mac/remove",{method:"POST",
+      body:JSON.stringify({cidr:resCidr(), mac})});
+    setResMsg(`已移除登记 ${mac}`, true);
+    await loadReservation(); setTimeout(load, 200);
+  } catch(e){ setResMsg("移除失败：" + e.message, false); }
+}
+
+// ---- ⑤ 分步 UDP 试取址 ---------------------------------------------------
+function randomStepMac(){
+  const b = () => Math.floor(Math.random()*256).toString(16).padStart(2,"0");
+  $("stepMac").value = "02:" + Array.from({length:5}, b).join(":");
+}
+function optValue(o){
+  if(o.value !== undefined) return o.value;
+  if(o.ip !== undefined) return o.ip;
+  if(o.token !== undefined) return o.token;
+  if(o.seconds !== undefined) return o.seconds + "s";
+  return "";
+}
+function packetCard(title, p){
+  if(!p) return "";
+  const cls = p.type==="ACK" ? "confirmed" : p.type==="NAK" ? "failed"
+            : p.type==="OFFER" ? "offered" : "none";
+  const opts = (p.options||[]).map(o =>
+    `<tr><td>${o.code}</td><td>${esc(o.name)}</td><td>${o.length}</td>` +
+    `<td>${esc(optValue(o))}</td><td class="pill">${esc((o.hex||"").slice(0,40))}${(o.hex||"").length>40?"…":""}</td></tr>`
+  ).join("");
+  return `<div class="pkt"><h4>${esc(title)} ${tag(cls, p.type)}` +
+    `<span class="muted">xid ${esc(p.xid)} · ${esc(p.from)}:${p.from_port ?? ""}</span></h4>` +
+    `<div class="pkt-body">` +
+    `<div class="pill" style="white-space:normal">yiaddr=${esc(p.yiaddr)} · ciaddr=${esc(p.ciaddr)} · ` +
+    `server-id=${esc(p.server_id||"-")} · chaddr=${esc(p.chaddr)} · lease=${p.lease_seconds??"-"}s` +
+    (p.offer_token ? ` · option224 token=<b>${esc(p.offer_token.slice(0,16))}…</b>` : "") + `</div>` +
+    `<table><thead><tr><th>码</th><th>选项</th><th>长度</th><th>解析值</th><th>HEX(节选)</th></tr></thead>` +
+    `<tbody>${opts}</tbody></table>` +
+    `<details><summary>原始报文 HEX（${Math.floor((p.raw_hex||"").length/2)} 字节，点击展开）</summary>` +
+    `<code>${esc(p.raw_hex||"")}</code></details></div></div>`;
+}
+function appendTranscript(html){
+  const box = $("stepTranscript");
+  const ph = $("stepPlaceholder");
+  if(ph) ph.remove();
+  box.insertAdjacentHTML("beforeend", html);
+  box.scrollTop = box.scrollHeight;
+}
+function transcriptLine(txt, cls){
+  appendTranscript(`<div class="muted" style="margin:8px 0 2px"${cls?' class="'+cls+'"':""}>${txt}</div>`);
+}
+
+async function stepDiscover(){
+  $("stepVerdict").textContent = "";
+  const mac = $("stepMac").value.trim() || null;
+  const reqIp = $("stepReqIp").value.trim() || null;
+  transcriptLine(`▶ 发送 DISCOVER → 旧机 UDP（MAC=${esc(mac||"随机")}${reqIp?`，请求 IP=${esc(reqIp)}`:""}）`);
+  try {
+    const r = await api("/api/lab/discover",{method:"POST",
+      body:JSON.stringify({mac, requested_ip:reqIp, timeout:2.0})});
+    if(r.mac) $("stepMac").value = r.mac;
+    stepRoundId = r.round_id;
+    transcriptLine(`◀ 事务 ${r.round_id} xid=${r.xid}，收到 ${r.offers.length} 个 OFFER 回包`);
+    if(!r.offers.length){
+      appendTranscript(`<div class="pkt"><div class="pkt-body inline-msg err">${esc(r.error||"无 OFFER")}</div></div>`);
+      $("stepVerdict").innerHTML = '<span class="inline-msg err">本段未发 Offer（保留下限拦截 / 暂缓 / 耗尽）</span>';
+      return;
+    }
+    r.offers.forEach((o,i) => appendTranscript(packetCard(`实收回包 OFFER #${i+1}`, o)));
+    $("stepVerdict").innerHTML = '<span class="inline-msg ok">已收到 OFFER（含令牌），可执行步骤 2</span>';
+  } catch(e){ transcriptLine(`<span class="inline-msg err">DISCOVER 失败：${esc(e.message)}</span>`); }
+}
+
+async function stepRequest(){
+  if(!stepRoundId){ $("stepVerdict").innerHTML='<span class="inline-msg err">请先执行步骤 1 DISCOVER</span>'; return; }
+  transcriptLine(`▶ 发送 REQUEST（事务 ${esc(stepRoundId)}，原样回带当前 OFFER 的 option-224 令牌）`);
+  try {
+    const r = await api("/api/lab/request",{method:"POST",
+      body:JSON.stringify({round_id:stepRoundId})});
+    appendTranscript(packetCard("实发 REQUEST", r.request_packet));
+    if(!r.replies.length) transcriptLine("◀ 等待超时，未收到回包");
+    r.replies.forEach(p => appendTranscript(packetCard(`实收回包 ${p.type}`, p)));
+    $("stepVerdict").innerHTML = `<span class="inline-msg ${r.ok?"ok":"err"}">确认结果：${esc(r.verdict)}</span>`;
+    show(r, r.ok);
+    loadReservation(); setTimeout(load, 300);
+  } catch(e){ transcriptLine(`<span class="inline-msg err">REQUEST 失败：${esc(e.message)}</span>`); }
+}
+
+async function runStaleDemo(){
+  $("stepVerdict").textContent = "演练进行中（真实 UDP 往返）…";
+  transcriptLine("━━ 引导演练：同一 MAC 连续两次 DISCOVER，同一地址应得到两个不同令牌的 OFFER ━━");
+  try {
+    const r = await api("/api/lab/stale-demo",{method:"POST",
+      body:JSON.stringify({mac:$("stepMac").value.trim()||null,
+        requested_ip:$("stepReqIp").value.trim()||null, timeout:2.0})});
+    if(r.mac) $("stepMac").value = r.mac;
+    (r.rounds || []).forEach((rd,ri) => {
+      transcriptLine(`── OFFER 轮次 ${ri+1}：${rd.round_id} xid=${rd.xid} 目标=${esc(rd.target)} ──`);
+      rd.offers.forEach(o => appendTranscript(packetCard(`OFFER 轮次 ${ri+1} 回包`, o)));
+    });
+    if(r.stale_request){
+      appendTranscript(packetCard("旧 DHCPREQUEST（携带 OFFER#1 旧令牌 / 旧 xid）", r.stale_request.request_packet));
+      r.stale_request.replies.forEach(p => appendTranscript(packetCard("旧 REQUEST 实收回包", p)));
+      transcriptLine(`旧 REQUEST 判定：${esc(r.stale_request.verdict)}` +
+        (r.same_ip ? `；两轮同址 ${esc(r.ip)}、令牌变化=${r.token_changed}` : "；两轮地址不同！"));
+    }
+    if(r.fresh_request){
+      appendTranscript(packetCard("新 DHCPREQUEST（携带 OFFER#2 新令牌）", r.fresh_request.request_packet));
+      r.fresh_request.replies.forEach(p => appendTranscript(packetCard("新 REQUEST 实收回包", p)));
+      transcriptLine(`新 REQUEST 判定：${esc(r.fresh_request.verdict)}`);
+    }
+    $("stepVerdict").innerHTML = `<span class="${r.ok?"verdict-ok":"verdict-bad"}">${esc(r.verdict || r.error || "演练失败")}</span>`;
+    show(r, !!r.ok);
+    loadReservation(); setTimeout(load, 300);
+  } catch(e){
+    $("stepVerdict").innerHTML = `<span class="inline-msg err">演练失败：${esc(e.message)}</span>`;
+  }
+}
+
+async function stepReset(){
+  await api("/api/lab/reset",{method:"POST"}).catch(()=>{});
+  stepRoundId = null;
+  $("stepTranscript").innerHTML = '<div class="muted" id="stepPlaceholder">（会话已清空；点击步骤按钮后这里展示实发/实收的 DHCP 报文与选项）</div>';
+  $("stepVerdict").textContent = "";
+}
+
 load();
 setInterval(()=>{ if($("autoRefresh").checked) load(); }, 3000);
 </script>

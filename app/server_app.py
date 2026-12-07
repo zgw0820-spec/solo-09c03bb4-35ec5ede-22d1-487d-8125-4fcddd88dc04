@@ -16,6 +16,12 @@ from pydantic import BaseModel, Field
 from . import protocol as proto
 from .config import Config
 from .dhcp_server import DHCPServer, LEASED, OWNER_NEW, OWNER_OLD, OWNER_PENDING
+from .reservation import (
+    normalize_mac,
+    segment_status,
+    validate_reserved_count,
+    ReservationError,
+)
 from .storage import Store
 
 
@@ -27,6 +33,17 @@ class RangeIn(BaseModel):
 
 class PauseIn(BaseModel):
     paused: bool
+
+
+class ReservedCountIn(BaseModel):
+    cidr: str
+    reserved_count: int = Field(ge=0)
+
+
+class ReservedMacIn(BaseModel):
+    cidr: str
+    mac: str
+    label: str | None = None
 
 
 class LeaseIn(BaseModel):
@@ -124,6 +141,78 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         store.set_range_paused(cidr, body.paused)
         store.add_event("api", "PAUSE", f"{cidr} paused={body.paused}")
         return {"ok": True, "cidr": cidr, "paused": body.paused}
+
+    # ---- repair-terminal reservation (old server's retained segment) ------
+    @app.get("/reservation/status")
+    def reservation_status(cidr: str):
+        if not store.get_range(cidr):
+            raise HTTPException(404, f"unknown range {cidr}")
+        return segment_status(store, cidr, offer_ttl=cfg.offer_ttl)
+
+    @app.post("/reservation/count")
+    def reservation_count(body: ReservedCountIn):
+        row = store.get_range(body.cidr)
+        if not row:
+            raise HTTPException(404, f"unknown range {body.cidr}")
+        if row["owner"] != cfg.role:
+            raise HTTPException(
+                409, f"range owned by {row['owner']}, not {cfg.role}")
+        try:
+            # Validates against CURRENT free slots (live leases + live offers).
+            validate_reserved_count(
+                store, body.cidr, body.reserved_count, cfg.offer_ttl)
+        except ReservationError as exc:
+            # Save rejected: the persisted setting is untouched ("沿用原设置").
+            raise HTTPException(409, detail={
+                "message": str(exc),
+                "cidr": body.cidr,
+                "requested": body.reserved_count,
+                "current_free": segment_status(
+                    store, body.cidr, offer_ttl=cfg.offer_ttl)["free_count"],
+                "reserved_count": int(row["reserved_count"]),
+            })
+        store.set_reserved_count(body.cidr, body.reserved_count)
+        st = segment_status(store, body.cidr, offer_ttl=cfg.offer_ttl)
+        store.add_event(
+            "api", "RESERVE-SET",
+            f"{body.cidr} reserved_count={body.reserved_count} "
+            f"free={st['free_count']} occupied={st['occupied_count']}")
+        return {"ok": True, **st}
+
+    @app.post("/reservation/mac/add")
+    def reservation_mac_add(body: ReservedMacIn):
+        row = store.get_range(body.cidr)
+        if not row:
+            raise HTTPException(404, f"unknown range {body.cidr}")
+        if row["owner"] != cfg.role:
+            raise HTTPException(
+                409, f"range owned by {row['owner']}, not {cfg.role}")
+        try:
+            mac = normalize_mac(body.mac)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        store.add_reserved_mac(body.cidr, mac, body.label)
+        store.add_event("api", "RESERVE-MAC",
+                        f"{body.cidr} register repair terminal mac={mac} "
+                        f"label={body.label or '-'}")
+        return {"ok": True, **segment_status(
+            store, body.cidr, offer_ttl=cfg.offer_ttl)}
+
+    @app.post("/reservation/mac/remove")
+    def reservation_mac_remove(body: ReservedMacIn):
+        row = store.get_range(body.cidr)
+        if not row:
+            raise HTTPException(404, f"unknown range {body.cidr}")
+        try:
+            mac = normalize_mac(body.mac)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        removed = store.remove_reserved_mac(body.cidr, mac)
+        store.add_event("api", "RESERVE-MAC",
+                        f"{body.cidr} unregister repair terminal mac={mac} "
+                        f"removed={removed}")
+        return {"ok": True, "removed": removed,
+                **segment_status(store, body.cidr, offer_ttl=cfg.offer_ttl)}
 
     @app.post("/leases/import")
     def import_lease(body: ImportIn):

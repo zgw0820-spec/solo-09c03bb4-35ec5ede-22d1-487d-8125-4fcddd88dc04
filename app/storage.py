@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS leases (
     state TEXT NOT NULL,                 -- leased | offered
     offered_at REAL,
     expires_at REAL,
+    offer_token TEXT,                    -- per-OFFER nonce (option 224), hex
+    offer_deadline REAL,                 -- absolute time the OFFER stays confirmable
     xid INTEGER,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -31,7 +33,16 @@ CREATE TABLE IF NOT EXISTS ranges (
     cidr TEXT PRIMARY KEY,
     owner TEXT NOT NULL,                 -- old | new | pending
     paused INTEGER NOT NULL DEFAULT 0,
+    reserved_count INTEGER NOT NULL DEFAULT 0,  -- repair-terminal slots kept free
     updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reserved_macs (
+    cidr TEXT NOT NULL,
+    mac TEXT NOT NULL,                   -- normalized lowercase xx:xx:...
+    label TEXT,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (cidr, mac)
 );
 
 CREATE TABLE IF NOT EXISTS handover_jobs (
@@ -72,7 +83,20 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first archive release."""
+        range_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(ranges)")}
+        if "reserved_count" not in range_cols:
+            self._conn.execute(
+                "ALTER TABLE ranges ADD COLUMN reserved_count INTEGER NOT NULL DEFAULT 0")
+        lease_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(leases)")}
+        if "offer_token" not in lease_cols:
+            self._conn.execute("ALTER TABLE leases ADD COLUMN offer_token TEXT")
+        if "offer_deadline" not in lease_cols:
+            self._conn.execute("ALTER TABLE leases ADD COLUMN offer_deadline REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -124,6 +148,25 @@ class Store:
             (cidr, owner, 1 if paused else 0, time.time()),
         )
 
+    def ensure_range(self, cidr: str, owner: str, paused: bool = False,
+                     reserved_count: int = 0) -> None:
+        """Insert demo range defaults only when the segment is unknown.
+
+        Unlike upsert_range this never overwrites operator settings (owner,
+        pause flag or reservation count) on container restart / re-seed.
+        """
+        self.execute(
+            "INSERT INTO ranges(cidr, owner, paused, reserved_count, updated_at) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(cidr) DO NOTHING",
+            (cidr, owner, 1 if paused else 0, int(reserved_count), time.time()),
+        )
+
+    def set_reserved_count(self, cidr: str, count: int) -> None:
+        self.execute(
+            "UPDATE ranges SET reserved_count=?, updated_at=? WHERE cidr=?",
+            (int(count), time.time(), cidr),
+        )
+
     def get_range(self, cidr: str) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM ranges WHERE cidr=?", (cidr,))
 
@@ -150,6 +193,28 @@ class Store:
             (owner, time.time(), cidr),
         )
 
+    # ---- repair-terminal MAC registry -----------------------------------
+    def add_reserved_mac(self, cidr: str, mac: str, label: str | None = None) -> None:
+        self.execute(
+            "INSERT OR IGNORE INTO reserved_macs(cidr, mac, label, created_at) "
+            "VALUES (?,?,?,?)",
+            (cidr, mac, label, time.time()),
+        )
+
+    def remove_reserved_mac(self, cidr: str, mac: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM reserved_macs WHERE cidr=? AND mac=?", (cidr, mac))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_reserved_macs(self, cidr: str | None = None) -> list[sqlite3.Row]:
+        if cidr:
+            return self.query(
+                "SELECT * FROM reserved_macs WHERE cidr=? ORDER BY created_at, mac",
+                (cidr,))
+        return self.query("SELECT * FROM reserved_macs ORDER BY cidr, created_at, mac")
+
     # ---- leases ---------------------------------------------------------
     def get_lease_by_ip(self, ip: str) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM leases WHERE ip=?", (ip,))
@@ -160,22 +225,32 @@ class Store:
             "ORDER BY updated_at DESC LIMIT 1", (mac,)
         )
 
+    def get_offer_by_mac(self, mac: str) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM leases WHERE mac=? AND state='offered' "
+            "ORDER BY updated_at DESC LIMIT 1", (mac,)
+        )
+
     def list_leases(self) -> list[sqlite3.Row]:
         return self.query("SELECT * FROM leases ORDER BY ip")
 
     def upsert_lease(self, ip: str, mac: str, state: str,
                      offered_at: float | None, expires_at: float | None,
-                     xid: int | None, imported: bool = False) -> None:
+                     xid: int | None, imported: bool = False,
+                     offer_token: str | None = None,
+                     offer_deadline: float | None = None) -> None:
         now = time.time()
         self.execute(
-            "INSERT INTO leases(ip, mac, state, offered_at, expires_at, xid, "
-            "created_at, updated_at, imported) VALUES (?,?,?,?,?,?,?,?,?) "
+            "INSERT INTO leases(ip, mac, state, offered_at, expires_at, "
+            "offer_token, offer_deadline, xid, created_at, updated_at, imported) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(ip) DO UPDATE SET mac=excluded.mac, state=excluded.state, "
             "offered_at=excluded.offered_at, expires_at=excluded.expires_at, "
-            "xid=excluded.xid, updated_at=excluded.updated_at, "
-            "imported=excluded.imported",
-            (ip, mac, state, offered_at, expires_at, xid, now, now,
-             1 if imported else 0),
+            "offer_token=excluded.offer_token, "
+            "offer_deadline=excluded.offer_deadline, xid=excluded.xid, "
+            "updated_at=excluded.updated_at, imported=excluded.imported",
+            (ip, mac, state, offered_at, expires_at, offer_token, offer_deadline,
+             xid, now, now, 1 if imported else 0),
         )
 
     def set_lease_state(self, ip: str, state: str,
@@ -187,6 +262,20 @@ class Store:
             (state, expires_at, xid, time.time(), ip),
         )
 
+    def confirm_offer(self, ip: str, expires_at: float, xid: int) -> bool:
+        """Convert a live OFFER row into a confirmed lease and drop the
+        one-shot offer token/deadline so a replayed old REQUEST can never
+        match the new offer afterwards. Returns False if the offer row was
+        already released (e.g. swept at its deadline)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE leases SET state='leased', expires_at=?, xid=?, "
+                "offer_token=NULL, offer_deadline=NULL, updated_at=? "
+                "WHERE ip=? AND state='offered'",
+                (expires_at, xid, time.time(), ip))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def delete_lease(self, ip: str) -> None:
         self.execute("DELETE FROM leases WHERE ip=?", (ip,))
 
@@ -196,6 +285,31 @@ class Store:
             "DELETE FROM leases WHERE state='offered' AND offered_at < ?",
             (now - ttl,),
         )
+
+    def expire_offers(self, ttl: float, now: float | None = None) -> list[dict[str, Any]]:
+        """Release every unconfirmed OFFER whose confirmation window has
+        passed. Rows created by the current code carry an absolute
+        offer_deadline (the original deadline survives restarts); legacy
+        rows fall back to offered_at + ttl. Returns released rows."""
+        now = now or time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ip, mac, offered_at, offer_deadline "
+                "FROM leases WHERE state='offered'"
+            ).fetchall()
+            expired: list[dict[str, Any]] = []
+            for r in rows:
+                deadline = r["offer_deadline"]
+                if deadline is None:
+                    deadline = (r["offered_at"] or now) + ttl
+                if deadline < now:
+                    expired.append({"ip": r["ip"], "mac": r["mac"]})
+            for item in expired:
+                self._conn.execute(
+                    "DELETE FROM leases WHERE ip=? AND state='offered'",
+                    (item["ip"],))
+            self._conn.commit()
+            return expired
 
     # ---- handover job ---------------------------------------------------
     def save_job(self, cidr: str, status: str, fail_after: int | None,
